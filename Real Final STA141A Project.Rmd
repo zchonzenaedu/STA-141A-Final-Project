@@ -1,0 +1,1185 @@
+---
+title: "Final Project STA141A"
+author: "Zac Chonzena"
+date: "2026-02-10"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+```{r Setup, include=FALSE}
+knitr::opts_chunk$set(include = FALSE)
+knitr::opts_knit$set(root.dir = "C:/STA 141A")
+library(tidyverse)
+library(cluster)
+library(patchwork)
+library(MASS)
+library(maps)
+library(sf)
+library(tigris)
+library(slider)
+library(ranger)
+library(xgboost)
+library(rpart)
+library(pROC)
+```
+
+# California Wildfire Prediction Modeling
+
+Natural disasters are extremely detrimental to the places and communities in which they occur. The cost of these disasters can range widely. From the economic cost of repairs, permanent damage of historical sites or buildings, or the loss of human life. The ability to **predict when and where** these natural disasters have been essential in saving lives and minimizing the costs these disasters cause. In the United States, **Wildfires** impose an estimated **394 to 893 billion** in economic costs and damages every year**(United States Joint Economic Committee)**. Between 1992 and 2015 there were **1.88 million** reported wildfires ranging from under an acre to over six hundred thousand acres. Recently in **California**, there have been massive fires burning entire communities, killing hundreds, and costing hundreds of billions in property damage. Effectively being able to estimating when and where fires will happen is critical to saving lives, communities, and our forests. The **Kaggle data set 1.88 Million Wildfires** has the record of these 1.88 million wildfires that took place in the United States over two decades. It includes many factors about these fires, including their size, location, who discovered it, how it started, and much more. This data set is an ideal baseline to build a **prediction model** to then **predict how many fires California will have in a given month**.
+
+```{r Importing Data Wildfires 1.88m and Weather}
+setwd("C:/STA 141A")
+wildfires <- read.csv("wildfiresfull.csv") #Full Dataset from Kaggle
+weather <- read.csv("ca_climate.csv") #This combinded data set was made by my friend Jaron using data here https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels-monthly-means?tab=overview
+head(wildfires)
+head(weather)
+```
+
+**In this report I will use the Kaggle data set and other weather data to make the most accurate prediction model that has the ability to predict wildfires in California. I will use a grid map of California as locations of where fires will occur. Then I will check to see how well the weather data is at predicting fires. Finally, I will build a model and use GLMs, Decision Trees, Random Forest, and XGBoost to test AUC to see which model is best.**
+
+```{r Reducing Wildfires to only 300 acres and above}
+big_fires <- wildfires %>% #Fire Class D and Above or greater than 300 acres
+  filter(FIRE_SIZE>=300)
+```
+
+The Kaggle data includes `r nrow(wildfires)` wildfires, but a majority of these are small wildfires that are not significant. **Small wildfires are quickly contained** and cause less damages. To make a model that predicts **significant wildfires**, I filtered to only include **wildfires 300 acres and above**. 
+
+The reason for filtering for fires above 300 acres is that this is the **cutoff** for wildfires **class E and above**. This is not to downplay the damages fires class D and below cause as those fires can still cause a large amount of damage if those acres are in a more critical area, but including the few small fires that cause big damage would over inflate the number of fires, leading to a less accurate model. Wildfires that **reach 300 acres** are the ones that can **quickly increase in size** if not contained quickly meaning finding these fires can prevent larger fires. After filtering we have **`r nrow(big_fires)`** significant wildfires in the United States.
+
+```{r Geographic Map of Wildfire points to Narrow Study}
+fireCountsByState <- big_fires %>% 
+  group_by(STATE) %>% #Groups by each state
+  summarise(count = n()) #Takes to total count of times it appears in the dataset
+
+fireCountsByState <- fireCountsByState %>% 
+                        arrange(desc(count)) #Sorts it so highest number is first and descends
+fireCountsByState #Check Highest Counts
+
+topStates <- fireCountsByState %>% #I manually selected top 10 states
+              filter(STATE %in% c("TX", "CA", "ID", "OK", "FL", "AK", "NM", "AZ", "NV", "MT"))
+
+top_states_hist<-ggplot(topStates, aes(x = reorder(STATE, count), y = count)) + 
+  geom_bar(stat = "identity") +
+    labs(title = "Figure A",
+           x = "Top 10 States",
+           y = "Total Wildfires over 300 arces")
+
+topStates2 <- big_fires %>% #I manually selected top 3 states to look on map
+              filter(STATE %in% c("TX", "CA", "ID"))
+
+us <- map_data("state")
+
+bigfiresgeomap<-ggplot() +
+  geom_polygon(data=us, aes(x=long, y=lat, group=group),fill="white", color="black") +
+  coord_quickmap()+
+    geom_point(data=topStates2, aes(x= LONGITUDE, y= LATITUDE, color=STATE), alpha=0.1) +
+      scale_color_manual(values = c("CA" = "red","TX" = "blue","ID" = "black"))+
+    labs(title = "Figure B",
+       x = "Longitude",
+       y = "Latitude") +
+       guides(color = guide_legend(override.aes = list(alpha = 1, size = 3)))
+bigfiresgeomap
+```
+
+Now as a Californian, I preferred to look closer into California's fires, but I first wanted to make sure California had a significant amount of data to look at compared to the rest of the United States.
+
+To do this I summed the total wildfires per state and the states with the most wildfires **(Figure A)**  **California**, **Texas**, and **Idaho** had the most wildfires over these 24 years. Graphing these three states **(Figure B)** showed Texas having pretty decent spread over the state, which would make it harder to predict exact locations where fires will occur. Idaho on the other hand had an interesting detail. There is a **semicircle around southern Idaho** that would be very interesting for predicting wildfires. I looked into this and realized that there is actually **heavy volcanic activity** in southern Idaho, with the Snake River Plain, which likely would be a **heavy effect on natural wildfires**. I felt like this would skew what was causing wildfires so I felt valid in my choice of choosing California. 
+
+```{r Wildfire Scatterplot, echo=FALSE, include=TRUE, fig.height=6, fig.width=12}
+top_states_hist|bigfiresgeomap
+```
+
+These figures gave me enough reason to decide to work with **just California**.
+
+```{r Selecting only CA data}
+fires <- big_fires %>%
+  filter(STATE=="CA")
+
+head(fires)
+glimpse(fires)
+```
+
+```{r Mising Values for California}
+missing_values <- tibble( # Creating Tibble to Store Missing Values
+  Var = colnames(fires), 
+  missing = 0
+)
+
+for(i in 1:39){ #Check all 39 Vars and Sum when either the Data is blank or N/A
+  missing <- sum(is.na(fires[[i]]) | fires[[i]] == "")
+  missing_values[i, 2] <- missing #Add to 2nd column of Missing Values Tibble
+}
+
+nfires <- nrow(fires) #Total California Fires
+missing_values$missingpercent <- missing_values$missing/nfires #Finding Percentage
+missing_values
+```
+
+## After looking at the complete Kaggle data in California I saw a lot of missing values information not useful for prediction modeling. The variables I decided to keep were as follows:
+
+- **FIRE_YEAR**: The Year the fire occurred. I choose this as its the first half of the temporal data to make a Fire_Date var later
+- **DISCOVERY_DOY**: The day of the year the fire started. I choose this as it is the second half of the temporal data
+- **FIRE_SIZE**: The final size of the fire. If a large fire has recently occurred in an area is a good predictor that it won't happen immediately after.
+- **LATITUDE&LONGITUDE**: The location of the fire. I choose these as my geographic indicators. 
+
+### I won't go into all the variables I didn't include, but I will mention a few.
+
+- **STATE**: Now while this may be seem like a good predictor, I already filtered the data to only include California so I don't need this
+- **CONT_X**: I didn't include any of the containment variables to make a burn duration as Fire_Size is a better way to tell the extremity of a fire. I could see a way to combine fire size and burn duration to show how extreme a fire was in a given day, but I will be on a month time scale so even if a 10k acre fire exploded in a couple days, I will take into account that it did get contained in only a few days. 
+- **STAT_CAUSE_CODE/DESCRIP**: This was the variable I cut off last as I wanted it in. However, a lot of these causes are human caused, and lightning can be accounted by the date as its normally a summer event. 
+
+```{r Choosing Data Points}
+fires <- fires %>%
+              dplyr::select(FIRE_YEAR, DISCOVERY_DOY, FIRE_SIZE, LATITUDE, LONGITUDE)
+#These points were chosen as they had no missing data, and were independent of the fire. This means these should be able to be chosen in a future month to predict if a fire occurs or not.
+
+fires <- fires %>%
+    mutate(FIRE_DATE = as.Date(paste(FIRE_YEAR, DISCOVERY_DOY, sep = "-"), format = "%Y-%j")) #Gives a Y-M-D format Date
+
+fires <- fires %>%
+    mutate(month = as.integer(format(FIRE_DATE, "%m"))) #month is easier to merge with weather data later
+```
+
+## Building Predictors {.tabset}
+
+The first thing that has to be done for prediction modeling to determine **where we are predicting if a fire occurs** or not. There is multiple methods to do this, like we can use **counties** or we can build something independent like **longitude and latitude grids**. If we see counties be a good method of indicating where fires are I will use that otherwise I will use latitude and longitude grids. In **Figure C** I graphed where fires occurred onto of a California County Map.
+
+```{r Starting with California only}
+ca_county <- map_data("county", "california")
+
+ca_county <- ca_county %>%
+  mutate(highlight = case_when(
+    subregion == "riverside" ~ "Riverside",
+    subregion == "san bernardino" ~ "San Bernardino",
+    TRUE ~ "Other"
+  ))
+
+californiafires <- ggplot(ca_county, aes(x = long, y = lat, group = group, fill = highlight)) +
+  geom_polygon(color = "black") +
+  scale_fill_manual(values = c("Riverside" = "blue",
+                               "San Bernardino" = "green",
+                               "Other" = "white")) +
+  
+  geom_point(data = fires, aes(x = LONGITUDE, y = LATITUDE, size = log(FIRE_SIZE)),
+             color = "red", alpha = 0.1, inherit.aes = FALSE) +
+  coord_quickmap() +
+  labs(title = "Figure C",
+       x = "Longitude",
+       y = "Latitude",
+       size = "Log(Fire Size)")
+
+californiafires
+```
+
+```{r Wildfire Map of California with Countities, echo=FALSE, include=TRUE}
+californiafires
+```
+
+This Map shows why using counties as location may be misleading. Looking at **Riverside County** and **San Bernardino County** show most clearly that fires **aren't evenly spread** across the county.
+
+Instead of focusing on Counties, I made a **Latitude and Longitude Grid by .25° by .25°**. This size works best as it will not be so specific that we will rarely see a fire in the same grid twice while also not being vague enough that the prediction is pointless. If we did 1° grids our squares would be 16 times larger which would absorb all the patterns.
+
+### .1° x .1°
+```{r Creating .1 x .1 degree Grids over CA and Spatial Patterns, echo=FALSE, include=TRUE}
+#I am choosing .1 by .1 degree grids over California as its not too narrow we won't see patterns but also not overly broad that there is only a few areas.
+
+fires.1 <- fires %>%
+  mutate(
+    lat_bin = floor(LATITUDE*10)/10, #This just floors the Lat to .1s instead of .00s
+    lon_bin = floor(LONGITUDE*10)/10, #Same as Above
+    ym = FIRE_YEAR * 100 + month   # A unique format for each month and year
+  )
+#head(fires.1)
+
+fire_grid.1 <- fires.1 %>% #Changing to a new dataframe combining it to combinations of grids and years/months
+  group_by(lon_bin, lat_bin, ym) %>%
+  summarise(n_fires = n(), .groups = "drop") #Sums total fires that occured in that grid on that yearmonth
+
+fire_grid.1 <- fire_grid.1%>% #Checks if any fire happened in that grid
+  mutate(fire_this_month = ifelse(n_fires>0,1,0))
+
+#head(fire_grid.1)
+
+fires_by_grid.1 <- fire_grid.1 %>%
+  group_by(lon_bin, lat_bin) %>%
+  summarise(total_fires = sum(n_fires), .groups = "drop")
+
+ggplot(fires_by_grid.1, aes(x = lon_bin, y = lat_bin, fill = total_fires)) +
+  geom_tile() +
+  coord_quickmap(xlim = c(-125, -112), ylim = c(32, 42)) +
+  scale_fill_viridis_c(option = "inferno") +
+  labs(
+    title = "Wildfire Counts by Grid Cell",
+    x = "Longitude",
+    y = "Latitude",
+    fill = "Total Fires"
+  ) +
+  theme_minimal()
+```
+
+### .2° x .2°
+```{r Creating .2 x .2 degree Grids over CA and Spatial Patterns, echo=FALSE, include=TRUE}
+#I am choosing .2 by .2 degree grids over California as its not too narrow we won't see patterns but also not overly broad that there is only a few areas.
+
+fires.2 <- fires %>%
+  mutate(
+    lat_bin = floor(LATITUDE*5)/5, #This just floors the Lat to .2s instead of .00s
+    lon_bin = floor(LONGITUDE*5)/5, #Same as Above
+    ym = FIRE_YEAR * 100 + month   # A unique format for each month and year
+  )
+#head(fires.2)
+
+fire_grid.2 <- fires.2 %>% #Changing to a new dataframe combining it to combinations of grids and years/months
+  group_by(lon_bin, lat_bin, ym) %>%
+  summarise(n_fires = n(), .groups = "drop") #Sums total fires that occured in that grid on that yearmonth
+
+fire_grid.2 <- fire_grid.2%>% #Checks if any fire happened in that grid
+  mutate(fire_this_month = ifelse(n_fires>0,1,0))
+
+#head(fire_grid.2)
+
+fires_by_grid.2 <- fire_grid.2 %>%
+  group_by(lon_bin, lat_bin) %>%
+  summarise(total_fires = sum(n_fires), .groups = "drop")
+
+ggplot(fires_by_grid.2, aes(x = lon_bin, y = lat_bin, fill = total_fires)) +
+  geom_tile() +
+  coord_quickmap(xlim = c(-125, -112), ylim = c(32, 42)) +
+  scale_fill_viridis_c(option = "inferno") +
+  labs(
+    title = "Wildfire Counts by Grid Cell",
+    x = "Longitude",
+    y = "Latitude",
+    fill = "Total Fires"
+  ) +
+  theme_minimal()
+```
+
+### .25° x .25°
+```{r Creating .25 x .25 degree Grids over CA and Spatial Patterns, echo=FALSE, include=TRUE}
+#I am choosing .25 by .25 degree grids over California as its not too narrow we won't see patterns but also not overly broad that there is only a few areas.
+
+fires.25 <- fires %>%
+  mutate(
+    lat_bin = floor(LATITUDE*4)/4, #This just floors the Lat to .25s instead of .00s
+    lon_bin = floor(LONGITUDE*4)/4, #Same as Above
+    ym = FIRE_YEAR * 100 + month   # A unique format for each month and year
+  )
+#head(fires)
+
+fire_grid.25 <- fires.25 %>% #Changing to a new dataframe combining it to combinations of grids and years/months
+  group_by(lon_bin, lat_bin, ym) %>%
+  summarise(n_fires = n(), .groups = "drop") #Sums total fires that occured in that grid on that yearmonth
+
+fire_grid.25 <- fire_grid.25%>% #Checks if any fire happened in that grid
+  mutate(fire_this_month = ifelse(n_fires>0,1,0))
+
+#head(fire_grid.25)
+
+fires_by_grid.25 <- fire_grid.25 %>%
+  group_by(lon_bin, lat_bin) %>%
+  summarise(total_fires = sum(n_fires), .groups = "drop")
+
+ggplot(fires_by_grid.25, aes(x = lon_bin, y = lat_bin, fill = total_fires)) +
+  geom_tile() +
+  coord_quickmap(xlim = c(-125, -112), ylim = c(32, 42)) +
+  scale_fill_viridis_c(option = "inferno") +
+  labs(
+    title = "Wildfire Counts by Grid Cell",
+    x = "Longitude",
+    y = "Latitude",
+    fill = "Total Fires"
+  ) +
+  theme_minimal()
+```
+
+### .5° x .5°
+```{r Creating .5 x .5 degree Grids over CA and Spatial Patterns, echo=FALSE, include=TRUE}
+#I am choosing .5 by .5 degree grids over California as its not too narrow we won't see patterns but also not overly broad that there is only a few areas.
+
+fires.5 <- fires %>%
+  mutate(
+    lat_bin = floor(LATITUDE*2)/2, #This just floors the Lat to .5s instead of .00s
+    lon_bin = floor(LONGITUDE*2)/2, #Same as Above
+    ym = FIRE_YEAR * 100 + month   # A unique format for each month and year
+  )
+#head(fires.5)
+
+fire_grid.5 <- fires.5 %>% #Changing to a new dataframe combining it to combinations of grids and years/months
+  group_by(lon_bin, lat_bin, ym) %>%
+  summarise(n_fires = n(), .groups = "drop") #Sums total fires that occured in that grid on that yearmonth
+
+fire_grid.5 <- fire_grid.5%>% #Checks if any fire happened in that grid
+  mutate(fire_this_month = ifelse(n_fires>0,1,0))
+
+#head(fire_grid.5)
+
+fires_by_grid.5 <- fire_grid.5 %>%
+  group_by(lon_bin, lat_bin) %>%
+  summarise(total_fires = sum(n_fires), .groups = "drop")
+
+ggplot(fires_by_grid.5, aes(x = lon_bin, y = lat_bin, fill = total_fires)) +
+  geom_tile() +
+  coord_quickmap(xlim = c(-125, -112), ylim = c(32, 42)) +
+  scale_fill_viridis_c(option = "inferno") +
+  labs(
+    title = "Wildfire Counts by Grid Cell",
+    x = "Longitude",
+    y = "Latitude",
+    fill = "Total Fires"
+  ) +
+  theme_minimal()
+```
+
+### 1° by 1°
+```{r Creating 1 x 1 degree Grids over CA and Spatial Patterns, echo=FALSE, include=TRUE}
+#I am choosing 1 by 1 degree grids over California as its not too narrow we won't see patterns but also not overly broad that there is only a few areas.
+
+fires1 <- fires %>%
+  mutate(
+    lat_bin = floor(LATITUDE*1)/1, #This just floors the Lat to 1s instead of .00s
+    lon_bin = floor(LONGITUDE*1)/1, #Same as Above
+    ym = FIRE_YEAR * 100 + month   # A unique format for each month and year
+  )
+#head(fires1)
+
+fire_grid1 <- fires1 %>% #Changing to a new dataframe combining it to combinations of grids and years/months
+  group_by(lon_bin, lat_bin, ym) %>%
+  summarise(n_fires = n(), .groups = "drop") #Sums total fires that occured in that grid on that yearmonth
+
+fire_grid1 <- fire_grid1%>% #Checks if any fire happened in that grid
+  mutate(fire_this_month = ifelse(n_fires>0,1,0))
+
+#head(fire_grid1)
+
+fires_by_grid1 <- fire_grid1 %>%
+  group_by(lon_bin, lat_bin) %>%
+  summarise(total_fires = sum(n_fires), .groups = "drop")
+
+ggplot(fires_by_grid1, aes(x = lon_bin, y = lat_bin, fill = total_fires)) +
+  geom_tile() +
+  coord_quickmap(xlim = c(-125, -112), ylim = c(32, 42)) +
+  scale_fill_viridis_c(option = "inferno") +
+  labs(
+    title = "Wildfire Counts by Grid Cell",
+    x = "Longitude",
+    y = "Latitude",
+    fill = "Total Fires"
+  ) +
+  theme_minimal()
+```
+
+
+## 
+```{r Fires back to .25 grid}
+fires <- fires.25
+fire_grid <- fire_grid.25
+```
+
+When predicting whether a fire occurs in these regions, now we have to account if multiple fires occurred in the same region, so I made a **variable to sum** the amount of wildfires in the .25 x .25 grid cell. Then if I also made an variable to check **if a fire occurred** in the grid on this given month. When it was true `fire_this_month = 1` 
+
+```{r All Grid Cells and Fire This Month}
+all_grids <- fire_grid %>% distinct(lat_bin, lon_bin) #Every Unique grid that ever had a fire
+
+# Generate a safe monthly sequence using actual dates
+start_date <- ymd(paste0(min(fire_grid$ym) %/% 100, "-", min(fire_grid$ym) %% 100, "-01"))
+end_date   <- ymd(paste0(max(fire_grid$ym) %/% 100, "-", max(fire_grid$ym) %% 100, "-01"))
+
+all_months <- tibble(date = seq.Date(start_date, end_date, by = "month")) %>%
+  mutate(year = year(date), month = month(date), ym = year * 100 + month) %>%
+  dplyr::select(ym, year, month)
+
+head(all_grids)
+head(all_months)
+
+panel <- crossing(all_grids, all_months)%>% #Starting to Create Final Data set Panel for Modeling
+  left_join(fire_grid, by = c("lon_bin","lat_bin","ym")) #Adds in all our Fire data to the grids
+glimpse(panel)
+
+panel<-panel%>% #All new grids have N/As for if a fire occured so number of fires is 0 and no fires occured this month
+  mutate(n_fires = replace_na(n_fires, 0), 
+         fire_this_month = replace_na(fire_this_month, 0)
+         )
+head(panel)
+```
+
+Now there is an indicator on if a fire occurred, but we don't have a way to tell if a fire didn't occur yet. To solve this I took note of every grid space that fell in California as combined this with **every grid** that a fire occurred. Now there was a complete data set for all of California on whether of not a fire happened in a **given grid** and **month**. I then set `fire_this_month = 0` for all these new grid points to tell us that a fire did not occur.  
+
+```{r Add Weather Data}
+weather <- weather %>%
+                dplyr::select(lat_bin, lon_bin, year, month, avg_temp_c, avg_daily_high_c, avg_daily_low_c, precip_total_mm, avg_gust_kmh, avg_solar_radiation_mjm2)
+
+weather <- weather %>%
+  mutate(ym = year * 100 + month)  # A unique format for each month and year)
+
+panel <- panel %>%
+  right_join(weather, by = c("lon_bin","lat_bin","year", "month", "ym")) #Inner join takes all weather point because just because a fire didn't happen in a loctation is good information
+
+panel<-panel%>% #All new grids have N/As for if a fire occured so number of fires is 0 and no fires occured this month
+  mutate(n_fires = replace_na(n_fires, 0), 
+         fire_this_month = replace_na(fire_this_month, 0)
+         )
+head(panel)
+
+# Sum NAs to make sure all data works
+missing_values <- tibble(
+  Var = colnames(panel),
+  missing = 0
+)
+
+
+for(i in 1:13){
+  missing <- sum(is.na(panel[[i]]) | panel[[i]] == "")
+  missing_values[i, 2] <- missing
+}
+head(missing_values, 13)
+
+nfires <- nrow(panel)
+missing_values$missingpercent <- missing_values$missing/nfires
+missing_values
+```
+
+Weather predictors were obtained from the **ERA5 reanalysis data set** provided by the **Copernicus Climate Change Service** and combined into a data set through their API **(Climate Data Store)**. The data points I used were `avg_temp_c`, `avg_daily_high_c`, `avg_daily_low_c`, `precip_total_mm`, `avg_gust_kmh`, and `avg_solar_radiation_mjm2`.
+
+```{r Prediction Target Next Month}
+panel <- panel %>%
+  arrange(lat_bin, lon_bin, ym) %>% #Order grids and months
+  group_by(lat_bin, lon_bin) %>%
+  mutate(
+    y_next = lead(fire_this_month, n = 1L) #If the next grid has a fire then this is a 1
+  ) %>%
+  ungroup()%>%
+  filter(!is.na(y_next))
+
+table(panel$y_next) #Check total amount of Fires Next
+```
+
+We want to use **current data to predict fires in the next month** so  whenever there was a fire in a month, the month before has a positive value of **`y_next`**. When **`y_next1 = 1`** this means the **next month has a wildfire**.
+
+The final variables I created here were **lag of fires** which were the amount of fires that occurred in an area in the last 12 months, **rolling sums** of fire sizes, number of fires, precipitation, temperature, and lastly **seasonality**. 
+
+This gave me my final prediction variables below. 
+
+```{r New Predictors}
+grid_fire_size <- fires%>%
+  group_by(lon_bin, lat_bin, ym) %>%
+  summarise(fire_size = sum(FIRE_SIZE, na.rm = TRUE))
+
+panel <- panel %>%
+  left_join(grid_fire_size, by = c("lat_bin","lon_bin", "ym")) %>%
+  mutate(fire_size = coalesce(fire_size, 0))
+
+panel <- panel %>%
+  arrange(lat_bin, lon_bin, ym) %>%
+  group_by(lat_bin, lon_bin) %>% 
+  mutate(fire_lag12 = coalesce(dplyr::lag(n_fires, 12), 0), #Need coalesce as first 11 months are NAs because no history #https://themockup.blog/posts/2022-11-16-rolling-summaries-with-slider-in-r/
+         fire_roll3 = slide_dbl(n_fires, sum, .before = 3, .after = -1,.complete = FALSE), 
+         fire_roll12 = slide_dbl(n_fires, sum, .before = 12, .after = -1,.complete = FALSE), 
+         size_roll3 = slide_dbl(fire_size, sum, .before = 3, .after = -1,.complete = FALSE), 
+         size_roll12 = slide_dbl(fire_size, sum, .before = 12, .after = -1,.complete = FALSE),
+         precip_roll3 = slide_dbl(precip_total_mm, sum, .before = 3, .after = -1,.complete = FALSE), 
+         precip_roll12 = slide_dbl(precip_total_mm, sum, .before = 12, .after = -1,.complete = FALSE), 
+         precip_roll24 = slide_dbl(precip_total_mm, sum, .before = 24, .after = -1,.complete = FALSE),
+         temp_roll3 = slide_dbl(avg_temp_c, sum, .before = 3, .after = -1,.complete = FALSE),
+         temp_roll12 = slide_dbl(avg_temp_c, sum, .before = 12, .after = -1,.complete = FALSE)
+         )
+
+panel %>% 
+  dplyr::select("n_fires", "fire_lag12", "fire_roll3", "fire_roll12", 
+         "size_roll3", "size_roll12", "precip_roll3","precip_roll12","precip_roll24", "temp_roll3","temp_roll12") %>%
+  summary
+
+
+```
+
+```{r Seasonality }
+panel <- panel %>% #This turns the points to almost a circle so by combining sin and cos of dec and jan they are close
+  mutate(month_sin = sin(2*pi*month/12),
+         month_cos = cos(2*pi*month/12)
+         )
+
+panel %>% dplyr::select('month', 'month_sin', 'month_cos') %>% head
+```
+
+```{r Look at dataset}
+head(panel)
+panel <- panel %>% # Weather data goes back further but n_fires and fire_this_month dont have data so saying 0 fires is wrong
+  filter(year != 1990, year != 1991)
+head(panel)
+```
+
+### Dataset Summary
+
+- **Number of Rows** : `r nrow(panel)`
+- **Min Year** : `r min(panel$year)`
+- **Max Year** : `r max(panel$year)`
+- **Spatial Unit** : ".25deg x .25deg lat-lon grid (floor bins)"
+- **Temporal Unit** : Monthly
+- **Outcome** : `y_next = 1` if any notable fire occurs in grid cell next month
+- **Predictors** : `lat_bin`, `lon_bin`,`month_cos`,`month_sin`,`year`,`n_fires`,`fire_lag12`,`fire_roll3`, `fire_roll12`, `size_roll3` `size_roll12`, `avg_temp_c`, `avg_daily_high_c`, `avg_daily_low_c`, `precip_total_mm`, `avg_gust_kmh`, `avg_solar_radiation_mjm2`, `precip_roll3`, `precip_roll12`, `precip_roll24`, `temp_roll3`, and lastly `temp_roll12`.
+
+# Exploratory Data Analysis 
+
+## Graph of ignition points and graph of squares
+
+Checking where wildfires are most likely to occur is important when analyzing other variables. By finding the areas with higher wildfire density, we can compare these locations with weather patterns to determine whether certain environmental conditions are associated with increased wildfire risk.
+
+```{r Better Fire Ignite Points}
+eda_spatial <- panel %>%
+  group_by(lon_bin, lat_bin) %>%        
+  summarise(
+    fire_rate = mean(y_next, na.rm = TRUE),  #Averaging next month Fires
+    .groups = "drop"
+  )
+#########
+
+y_next_map <-ggplot(eda_spatial, aes(x = lon_bin, y = lat_bin, fill = fire_rate)) +
+  coord_quickmap(xlim = c(-125, -112), ylim = c(32, 42)) + 
+  geom_tile() +
+  scale_fill_viridis_c(option = "inferno") +
+  labs(
+    title = "Mean next-month notable-fire rate by grid cell",
+    x = "Longitude bin (floor)",
+    y = "Latitude bin (floor)",
+    fill = "Next Month Fire % (Avg)"
+  ) +
+  theme_minimal()
+```
+
+```{r Wildfire Map Y_Next, echo=FALSE, include=TRUE}
+y_next_map
+```
+
+```{r Build Histogram for Monthy Fire}
+WildfiresperMonth <- ggplot(fires, aes(x=month)) + # Each Month on X
+  geom_histogram(binwidth = .5)+ #Counting number of events per month independent of year
+  scale_x_continuous(breaks = 1:12, labels = month.abb) +
+  labs(title = "Number of Wildfires in Each Month in California",
+           x = "Month",
+           y = "# of Wildfires") 
+```
+
+```{r Month Histogram, echo=FALSE, include=TRUE}
+WildfiresperMonth
+```
+
+  After seeing this I wanted to see if **precipitation** had something to do with this as **Nov - Apr** are a lot **wetter** months compared to **May - Oct**.
+
+## Total Average Precipitation by Season {.tabset}
+
+I wanted to see how **precipitation** differed across California to see if dry places had more fires and wet places had less. I first did an average of precipitation across all data but what I noticed is that **southern California wasn't significantly dryer** than those around it compared to how fire heavy it was, and the **even dryer** area east of it had very **few fires**. This made me realize we need **fuel** to burn in a fire so actually having rain in winter and dry in summer would actually make sense. This then lead me to graphing each **season's precipitation** to see if there was a pattern. 
+
+After seeing here that fire regions **do** get a fair amount of precipitation which may lead to **plant growth** which allows it to burn in fires during the hot summer months when there is no rain. Also spring and fall still have decent precipitation which could be a reason why the don't have as many fires compared to the south.
+
+```{r Complete Avg Precip Map}
+precip_means <- panel %>%
+  group_by(lon_bin, lat_bin) %>%        
+  summarise(
+    precip_total = mean(precip_total_mm, na.rm = TRUE),  #Averaging next month Fires
+    .groups = "drop"
+  )
+#########
+
+av_precip_map <- ggplot(precip_means, aes(x = lon_bin, y = lat_bin, fill = precip_total)) +
+  coord_quickmap(xlim = c(-125, -112), ylim = c(32, 42)) + 
+  geom_tile() +
+  scale_fill_viridis_c(option = "plasma",limits = c(0, 300),oob = scales::squish) +
+  labs(
+    title = "Total Average Precip Per Geographic Square",
+    x = "Longitude bin (floor)",
+    y = "Latitude bin (floor)",
+    fill = "Average Precipitation"
+  ) +
+  theme_minimal()
+```
+```{r Creating season Var}
+panel <- panel %>%
+  mutate(season = case_when(
+    month %in% c(3, 4, 5)  ~ "Spring",
+    month %in% c(6, 7, 8)  ~ "Summer",
+    month %in% c(9, 10, 11) ~ "Autumn",
+    month %in% c(12, 1, 2) ~ "Winter",
+    TRUE ~ "Other" # Handles missing/invalid months
+  ))
+```
+```{r Seasonal Precip Maps}
+precip_means_seasonal <- panel %>%
+  group_by(lon_bin, lat_bin, season) %>%        
+  summarise(
+    precip_total_season = mean(precip_total_mm, na.rm = TRUE),  #Averaging next month Fires
+    .groups = "drop"
+  )
+#########
+
+#Winter Map
+av_precip_map_winter <- precip_means_seasonal%>%
+  filter(season=="Winter")%>%
+ggplot(aes(x = lon_bin, y = lat_bin, fill = precip_total_season)) +
+  coord_quickmap(xlim = c(-125, -112), ylim = c(32, 42)) + 
+  geom_tile() +
+  scale_fill_viridis_c(option = "plasma",limits = c(0, 300),oob = scales::squish) +
+  labs(
+    title = "Winter",
+    x = "Longitude bin (floor)",
+    y = "Latitude bin (floor)",
+    fill = "Average Precipitation"
+  ) +
+  theme_minimal()
+
+#Spring Map
+av_precip_map_spring <-precip_means_seasonal%>%
+  filter(season=="Spring")%>%
+ggplot(aes(x = lon_bin, y = lat_bin, fill = precip_total_season)) +
+  coord_quickmap(xlim = c(-125, -112), ylim = c(32, 42)) + 
+  geom_tile() +
+  scale_fill_viridis_c(option = "plasma",limits = c(0, 300),oob = scales::squish) +
+  labs(
+    title = "Spring",
+    x = "Longitude bin (floor)",
+    y = "Latitude bin (floor)",
+    fill = "Average Precipitation"
+  ) +
+  theme_minimal()
+
+#Summer Map
+av_precip_map_summer <-precip_means_seasonal%>%
+  filter(season=="Summer")%>%
+ggplot(aes(x = lon_bin, y = lat_bin, fill = precip_total_season)) +
+  coord_quickmap(xlim = c(-125, -112), ylim = c(32, 42)) + 
+  geom_tile() +
+  scale_fill_viridis_c(option = "plasma",limits = c(0, 300),oob = scales::squish) +
+  labs(
+    title = "Summer",
+    x = "Longitude bin (floor)",
+    y = "Latitude bin (floor)",
+    fill = "Average Precipitation"
+  ) +
+  theme_minimal()
+
+#Fall Map
+av_precip_map_fall <-precip_means_seasonal%>%
+  filter(season=="Autumn")%>%
+ggplot(aes(x = lon_bin, y = lat_bin, fill = precip_total_season)) +
+  coord_quickmap(xlim = c(-125, -112), ylim = c(32, 42)) + 
+  geom_tile() +
+  scale_fill_viridis_c(option = "plasma",limits = c(0, 300),oob = scales::squish) +
+  labs(
+    title = "Fall",
+    x = "Longitude bin (floor)",
+    y = "Latitude bin (floor)",
+    fill = "Average Precipitation"
+  ) +
+  theme_minimal()
+
+precip_seasonal_maps <- (av_precip_map_spring | av_precip_map_summer) / (av_precip_map_fall | av_precip_map_winter)
+```
+
+### Yearly Average
+```{r echo=FALSE, include=TRUE, fig.height=5, fig.width=5}
+av_precip_map
+```
+
+### Winter
+```{r echo=FALSE,include=TRUE, fig.height=4, fig.width=5}
+av_precip_map_winter
+```
+
+### Spring
+```{r echo=FALSE, include=TRUE, fig.height=4, fig.width=5}
+av_precip_map_spring
+```
+
+### Summer
+```{r echo=FALSE, include=TRUE, fig.height=4, fig.width=5}
+av_precip_map_summer
+```
+
+### Fall
+```{r echo=FALSE, include=TRUE, fig.height=4, fig.width=5}
+av_precip_map_fall
+```
+
+## Other Seasonal Componets {.tabset}
+
+Also included in the weather data set was **wind gusts**, **temperature**, and **solar radiation**. 
+
+**Wind** is a big factor in what determines if a wildfire is small and **contained quickly** or becomes larger. **High Solar Radiation** will cause plants to **dry up** quicker which makes it **easier to ignite**. This is also correlated with temperature as there are other factors that may cool down an area, the sun is one of the biggest factors to warm an area. In the **Figures** Below, I graphed how these factors were when fire season picked up.
+
+```{r Weather Maps}
+hotMonths <- panel%>%
+  filter(month %in% c(5,6,7,8,9))
+
+SummerHeat<-ggplot(hotMonths, aes(x = lon_bin, y = lat_bin, fill = avg_daily_high_c)) +
+  coord_quickmap(xlim = c(-125, -112), ylim = c(32, 42)) + 
+  geom_tile() +
+  scale_fill_viridis_c(option = "plasma",limits = c(0, 50),oob = scales::squish) +
+  labs(
+    title = "Average High In Summer Per Geographic Square",
+    x = "Longitude bin (floor)",
+    y = "Latitude bin (floor)",
+    fill = "Temp (C)"
+  ) +
+  theme_minimal()
+
+WindyMap<-ggplot(hotMonths, aes(x = lon_bin, y = lat_bin, fill = avg_gust_kmh)) +
+  coord_quickmap(xlim = c(-125, -112), ylim = c(32, 42)) + 
+  geom_tile() +
+  scale_fill_viridis_c(option = "plasma") +
+  labs(
+    title = "Wind Gusts",
+    x = "Longitude bin (floor)",
+    y = "Latitude bin (floor)",
+    fill = "Average Gust (kmh)"
+  ) +
+  theme_minimal()
+
+SolarMap<-ggplot(hotMonths, aes(x = lon_bin, y = lat_bin, fill = avg_solar_radiation_mjm2)) +
+  coord_quickmap(xlim = c(-125, -112), ylim = c(32, 42)) + 
+  geom_tile() +
+  scale_fill_viridis_c(option = "plasma") +
+  labs(
+    title = "Average Solar Radiation Geographic Square",
+    x = "Longitude bin (floor)",
+    y = "Latitude bin (floor)",
+    fill = "Solar Radiation (mjm2)"
+  ) +
+  theme_minimal()
+
+WindyMap|SolarMap
+```
+### Summer Heat
+```{r Summer Heat Map, echo=FALSE, include=TRUE, fig.height=6,fig.width=6}
+SummerHeat
+```
+
+### Summer Wind
+```{r Summer Wind Map, echo=FALSE, include=TRUE, fig.height=6,fig.width=6}
+WindyMap
+```
+
+### Solar Radiation
+```{r Summer Rad Map, echo=FALSE, include=TRUE, fig.height=6,fig.width=6}
+SolarMap
+```
+
+
+## Linear Trends over Time {.tabset}
+
+Over the two decades, there could have been factors that changed the amount of wildfire. I wanted to check if the **average**, **median**, and **total wildfires** changed **over the years**.
+
+In **Figures D-F** we see a **decrease in total wildfires**, however those wildfires seem to be **getting larger** over the years. This reinforces the need for a good prediction model as we are seeing an increasing trend for large wildfires. 
+
+### Fire Amounts
+```{r Fire Size Average, echo=FALSE, include=TRUE}
+fires_per_year <- fires %>%
+  group_by(FIRE_YEAR) %>%
+  summarise(
+    total_fires = n(),
+    mean_fire_size = mean(FIRE_SIZE, na.rm = TRUE),
+    median_fire_size = median(FIRE_SIZE, na.rm = TRUE),
+    .groups = "drop"
+    )
+
+WildfiresPerYear <- ggplot(fires_per_year, aes(x = FIRE_YEAR, y = total_fires)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Figure D",
+    x = "Year",
+    y = "Amount of Wildfires"
+  ) +
+  theme_minimal()
+
+MeanWildfireSize <-ggplot(fires_per_year, aes(x = FIRE_YEAR, y = mean_fire_size)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Figure E",
+    x = "Year",
+    y = "Mean size of Wildfires"
+  ) +
+  theme_minimal()
+
+MedianWildfireSize <- ggplot(fires_per_year, aes(x = FIRE_YEAR, y = median_fire_size)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Figure F",
+    x = "Year",
+    y = "Median Size of Wildfires"
+  ) +
+  theme_minimal()
+
+WildfiresPerYear
+```
+
+### Fire Size Avg
+```{r Fire Size Median, echo=FALSE, include=TRUE}
+MeanWildfireSize
+```
+
+### Fire Size Median
+```{r Total Fires, echo=FALSE, include=TRUE}
+MedianWildfireSize
+```
+
+# Modeling
+
+To start my prediction modeling I had to first make a **baseline model** to improve upon. Using only the Kaggle data. I used the variables `y_next` as my predictor variable and used `lat_bin`, `lon_bin`,`month_cos`,`month_sin`,`year`,`n_fires`,`fire_lag12`,`fire_roll3`, `fire_roll12`, `size_roll3`, and lastly `size_roll12`.  
+
+I choose these variables as a baseline because it uses the data in the original data set and only turned it to a grid format and took rolling sums and lags of fires and fire sizes.
+
+In the Base GLM I use
+
+<span title="y_next ~ lat_bin + lon_bin + month_cos + month_sin + year + n_fires + fire_lag12 + fire_roll3 + fire_roll12 + size_roll3 + size_roll12" style="text-decoration: underline; cursor: help;">
+GLM model formula
+</span>.
+
+For my **advanced model** I wanted to include some of my weather data. Above we saw how **weather** has a predictive effect so I added these variables. `avg_temp_c`, `avg_daily_high_c`, `avg_daily_low_c`, `precip_total_mm`, `avg_gust_kmh`, `avg_solar_radiation_mjm2`, `precip_roll3`, `precip_roll12`, `precip_roll24`, `temp_roll3`, and lastly `temp_roll12`.
+
+Depending on which model I am using will depend how how I use these advance variables. In the GLM I would use 
+
+Depending on which model I am using will determine how these advanced variables are incorporated. 
+
+In the Better GLM I use 
+
+<span title="y_next ~ lat_bin + lon_bin + month_cos + month_sin + year + n_fires + fire_lag12 + fire_roll3 + fire_roll12 + size_roll3 + size_roll12 + avg_temp_c + avg_daily_high_c + avg_daily_low_c + precip_total_mm + avg_gust_kmh + avg_solar_radiation_mjm2 + precip_roll3 + precip_roll12 + precip_roll24 + temp_roll3 + temp_roll12 + fire_lag12:avg_gust_kmh + month_sin:precip_total_mm + fire_roll3:precip_total_mm + fire_roll12:avg_temp_c" style="text-decoration: underline; cursor: help;">
+GLM model formula
+</span>.
+
+```{r Baseline Model and Better Model}
+model_df <- panel %>%
+  mutate(y_next = factor(y_next, levels = c(0, 1))) %>%
+  dplyr::select(y_next, lat_bin, lon_bin, month_cos, month_sin, year, 
+         n_fires, fire_lag12, fire_roll3, fire_roll12, size_roll3,
+         size_roll12)
+glimpse(model_df)
+
+better_model <- panel %>%
+  mutate(y_next = factor(y_next, levels = c(0, 1))) %>%
+  dplyr::select(y_next, lat_bin, lon_bin, month_cos, month_sin, year, 
+         n_fires, fire_lag12, fire_roll3, fire_roll12, size_roll3,
+         size_roll12, avg_temp_c, avg_daily_high_c, avg_daily_low_c,
+         precip_total_mm, avg_gust_kmh, avg_solar_radiation_mjm2, precip_roll3, precip_roll12, 
+         precip_roll24, temp_roll3, temp_roll12)
+glimpse(better_model)
+
+# Sum NAs
+missing_values <- tibble(
+  Var = colnames(panel),
+  missing = 0
+)
+
+
+for(i in 1:22){
+  missing <- sum(is.na(panel[[i]]) | panel[[i]] == "")
+  missing_values[i, 2] <- missing
+}
+head(missing_values, 39)
+
+nfires <- nrow(panel)
+missing_values$missingpercent <- missing_values$missing/nfires
+missing_values
+
+#Approx 2% of weather data is missing so I drop it safely
+
+#Needed for Random Forest 
+
+#Better for Effic
+better_model <- better_model %>%
+  mutate(
+    lat_bin = as.factor(lat_bin),
+    lon_bin = as.factor(lon_bin)
+  )
+```
+
+# Model Fitting and Validation
+
+```{r Train and Validate for Baseline Model}
+set.seed(15)
+
+accuracy <- (mean(panel$y_next == 0)*100)
+
+years_sorted <- sort(unique(model_df$year))
+min_train_years <- 3
+
+feat_formula <- y_next ~ lat_bin + lon_bin + month_cos + month_sin + year +
+  n_fires + fire_lag12 + fire_roll3 + fire_roll12 + size_roll3 + size_roll12
+
+fold_results_base <- tibble(
+    train_end_year = years_sorted[(min_train_years):(length(years_sorted) - 2)],
+    valid_year = years_sorted[(min_train_years + 1):(length(years_sorted) - 1)]) %>%
+  mutate(
+      # Logistic Regression
+      auc_glm_base = map2_dbl(train_end_year, valid_year, function(tr_end, va_year) {
+          train <- model_df %>% filter(year <= tr_end)
+          valid <- model_df %>% filter(year == va_year)
+          
+          ######### FILL IN THE MISSING PARTS #########
+          fit <- glm(feat_formula, data=train, family = binomial)
+
+          p_hat <- predict(fit, newdata = valid, type = "response")
+
+          #########
+
+          roc_obj <- roc(response = valid$y_next, predictor = p_hat, quiet = TRUE)
+          as.numeric(auc(roc_obj))})
+        )
+
+fold_results_base
+```
+
+```{r Model Training for Better Model GLM}
+set.seed(15)
+
+years_sorted <- sort(unique(better_model$year))
+min_train_years <- 3
+
+feat_formula <- y_next ~ lat_bin + lon_bin + month_cos + month_sin + year +
+  n_fires + fire_lag12 + fire_roll3 + fire_roll12 + size_roll3 + size_roll12 +
+  avg_temp_c + avg_daily_high_c + avg_daily_low_c + precip_total_mm + avg_gust_kmh+ 
+  avg_solar_radiation_mjm2 +precip_roll3 + precip_roll12 + precip_roll24 + temp_roll3 +
+  temp_roll12 + fire_lag12:avg_gust_kmh + month_sin:precip_total_mm + 
+  fire_roll3:precip_total_mm + fire_roll12:avg_temp_c
+
+fold_results_better <- tibble(
+    train_end_year = years_sorted[(min_train_years):(length(years_sorted) - 2)],
+    valid_year = years_sorted[(min_train_years + 1):(length(years_sorted) - 1)]) %>%
+  mutate(
+      # Logistic Regression
+      auc_glm_better = map2_dbl(train_end_year, valid_year, function(tr_end, va_year) {
+          train <- better_model %>% filter(year <= tr_end)
+          valid <- better_model %>% filter(year == va_year)
+          
+          ######### GLM Model #########
+          fit <- glm(feat_formula, data=train, family = binomial)
+
+          p_hat <- predict(fit, newdata = valid, type = "response")
+
+          #########
+
+          roc_obj <- roc(response = valid$y_next, predictor = p_hat, quiet = TRUE)
+          as.numeric(auc(roc_obj))})
+  )
+```
+
+```{r Modeling Training Tree}
+set.seed(15)
+
+#Save to R project
+
+        # Tree Model
+feat_formula <- y_next ~ lat_bin + lon_bin + month_cos + month_sin + year +
+  n_fires + fire_lag12 + fire_roll3 + fire_roll12 + size_roll3 + size_roll12 +
+  avg_temp_c + avg_daily_high_c + avg_daily_low_c + precip_total_mm + avg_gust_kmh+ 
+  avg_solar_radiation_mjm2
+
+fold_results_better <- fold_results_better  %>%
+  mutate(
+      auc_tree_better = map2_dbl(train_end_year, valid_year, function(tr_end, va_year) {
+          train <- better_model %>% filter(year <= tr_end)
+          valid <- better_model %>% filter(year == va_year)
+          
+          ######### Tree Model #########
+          fit <- rpart(
+                    feat_formula,
+                    data = train,
+                    method = "class",
+                    control = rpart.control(cp = 0.0001)
+                    ) 
+
+          p_hat <- predict(fit, newdata = valid, type = "prob")[,2]
+
+          #########
+
+          roc_obj <- roc(response = valid$y_next, predictor = p_hat, quiet = TRUE)
+          as.numeric(auc(roc_obj))})
+  )
+```
+
+```{r Model Training Random Forest}
+set.seed(15)
+
+        # Random Forest
+
+fold_results_better <- fold_results_better  %>%
+  mutate(  
+      auc_rf = map2_dbl(train_end_year, valid_year, function(tr_end, va_year) {
+          train <- better_model %>% filter(year <= tr_end)
+          valid <- better_model %>% filter(year == va_year)
+          
+          ######### RF Model #########
+          
+          #Using Ranger instead of RF because randomforest was too Slow
+          fit <- ranger(
+                  feat_formula,
+                  data = train,
+                  num.trees = 200,
+                  mtry = 2,
+                  importance = "impurity",
+                  probability = TRUE
+                  )
+
+          p_hat <- predict(fit, data = valid)$predictions[,2]
+
+          #########
+
+          roc_obj <- roc(response = valid$y_next, predictor = p_hat, quiet = TRUE)
+          as.numeric(auc(roc_obj))})
+  )
+```
+
+```{r Test}
+table(panel$y_next) # target is your binary outcome
+prop.table(table(panel$y_next))
+```
+
+```{r Model Training XGBoost Best Model}
+set.seed(15)
+
+fold_results_better <- fold_results_better %>%
+  mutate(
+    auc_xgb = purrr::map2_dbl(train_end_year, valid_year, function(tr_end, va_year) {
+      train <- better_model %>% filter(year <= tr_end) #Training Model up to year before
+      valid <- better_model %>% filter(year == va_year) #Check Model
+
+      Out_Train <- as.numeric(as.character(train$y_next))
+      Pre_Train <- train %>% dplyr::select(-y_next, -year) #Removing Trend of Year as want to focus more on weather and location
+
+      Out_Valid <- as.numeric(as.character(valid$y_next))
+      Pre_Valid <- valid %>% dplyr::select(-y_next, -year)
+
+      Train_matrix <- model.matrix(~ . - 1, data = Pre_Train) #Matrix Needed for XGBoost
+      Valid_matrix <- model.matrix(~ . - 1, data = Pre_Valid)
+
+      dtrain <- xgb.DMatrix(data = Train_matrix, label = Out_Train) #Train the Data
+      dvalid <- xgb.DMatrix(data = Valid_matrix, label = Out_Valid) #To Check
+
+      scale_pos_weight <- sum(Out_Train == 0) / max(sum(Out_Train == 1), 1) #bc fires are so rare need this to give them weight
+
+      parameters <- list(
+        objective = "binary:logistic", #y_next is binary
+        eval_metric = "auc", #AUC testing
+        max_depth = 3,
+        eta = 0.05, #I check between 0.01 to 0.06 adn 0.05 had the best AUC
+        tree_method = "hist",
+        subsample = 0.8, #Checked 0.6 to .9 and .8 had highest AUC
+        colsample_bytree = 0.8,
+        lambda = 1,
+        alpha = 0.5,
+        nthread = max(1, parallel::detectCores() - 1),
+        scale_pos_weight = scale_pos_weight
+      )
+
+      fit <- xgb.train(
+        params = parameters,
+        data = dtrain,
+        nrounds = 2000,
+        watchlist = list(train = dtrain, eval = dvalid),
+        early_stopping_rounds = 25,
+        maximize = TRUE,
+        verbose = 0
+      )
+
+      p_hat <- predict(fit, Valid_matrix)
+
+      roc_obj <- pROC::roc(response = valid$y_next, predictor = p_hat, quiet = TRUE)
+      as.numeric(pROC::auc(roc_obj))
+    })
+  )
+class(better_model$y_next)
+```
+
+When choosing a best prediction model, I needed an accurate way to check how well the model predicts wildfires. The thing with wildfires is they are **extremely rare events** that only happen every so often. This means most of the time we should not expect a wildfire to occur. If we used **Accuracy** and just said that a fire would never occur we would have **`r accuracy`%** accuracy but it would be meaningless. Accuracy doesn't weight **false negatives** differently, so since our data is heavily weighted toward an event not happening we will get meaningless accuracy.
+
+The point of this fire prediction model is to predict **when and where wildfires are likely to occur** to properly prepare for them to minimize costs. This means we should use a model that can properly determine if an area is at a **higher fire** risk even if that means it may say an area will have a fire that won't. 
+
+This is why I will be using **Area Under the Receiver Operating Characteristic Curve (AUC)** as it measures the probability that a randomly `y_next = 1` will have a **higher predicted probability** than `y_next = 0`. AUC measures the probability that the model assigns higher predicted risk to a randomly selected wildfire compared to a randomly selected no fire observation.  
+
+I will be using a **baseline model** which will be a **GLM** using all the variables in the baseline model stated above.
+
+I wanted to test multiple models against the baseline model. First I wanted to see how much of an **improvement the weather** data points improved the GLM model alone. This alone would tell me if the weather points **were a good inclusion** to the model. 
+
+I then wanted to test two more of the models we learned in class: the **Decision Tree** and **Random Forest**. Both of these models are better at mapping strong **non-linear trends**. This would help with wildfires as there is a lot of complex factors that may be non-linear so it will be a good thing to refer back on. Random Forest is a more complex model as it uses **averaging over decision trees** to find what works best. 
+
+Last but not least a new model I plan using is the **XGBoost Model**. XGBoost **(eXtreme Gradient Boosting)** is a very strong predictive model that is **highly efficient** and uses **regularization** to handle large data sets quick and accurately **(Kavlakoglu)**. It is a very good model for temporal data, and also has the ability to account for rare events like wildfires that only have a small percentage of the time and give it strong weight in the data set. Also to prevent over fitting I did 5 folds as before doing this there was stronger over fitting. Combining all of these together makes me believe it will be the best model with the highest average AUC over the years. 
+
+
+```{r Combined Base and Better AUC}
+results <- fold_results_base %>%
+  left_join(fold_results_better, by = c("valid_year", "train_end_year"))
+results
+```
+
+```{r Fold Graphs, fig.height=6,fig.width=8}
+fold_long <- results %>%
+  pivot_longer(
+    cols = c(auc_glm_base, auc_glm_better, auc_tree_better, auc_rf, auc_xgb), # auc_glm_better, auc_tree_better, auc_rf,
+    names_to = "model",
+    values_to = "auc"
+  )
+
+AUC_Graph <- ggplot(fold_long, aes(x = valid_year, y = auc, color = model)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  labs(
+    title = "Time-aware cross-validation diagnostic: AUC by validation year",
+    x = "Validation year",
+    y = "AUC",
+    color = "Model"
+  ) + 
+  theme_minimal()
+
+AUCs <- tibble(
+  Model = c("Base Model","Better Model","Tree Model","Random Forest Model","XGBoosted Model"),
+  Mean_AUC = c(mean(results$auc_glm_base),mean(results$auc_glm_better),mean(results$auc_tree_better),mean(results$auc_rf),mean(results$auc_xgb)
+  )
+)
+
+AUCs
+
+cat('Overall, XGboost outperforms logistic regression in AUC by ', 
+    round(mean(results$auc_xgb) / mean(results$auc_glm_base) * 100, 2) - 100, "%", sep= '')
+
+AUC_Improvement <- (round(mean(results$auc_xgb) / mean(results$auc_glm_base) * 100, 2) - 100)
+AUC_Improvement
+```
+
+```{r AUC Graph,echo=FALSE, include=TRUE}
+AUC_Graph
+```
+
+Looking at the graph, XGBoost is the strongest model for almost every single year besides 2 years were the improved glm just barely does better. To check the numbers to see how much better XGBoost was we would have to average the AUC values over the years. 
+
+Looking at our models we get these average AUCs over the years:
+
+- **Baseline GLM**: `r mean(results$auc_glm_base)`%
+- **Improved GLM**: `r mean(results$auc_glm_better)`%
+- **Decision Tree**: `r mean(results$auc_tree_better)`%
+- **Random Forest**: `r mean(results$auc_rf)`%
+- **XGBoost**: `r mean(results$auc_xgb)`%
+
+**Overall, XGBoost outperforms the baseline model in AUC by `r AUC_Improvement`%**
+
+## Summary
+
+Overall, the **XGBoost model** was the strongest model for prediction. Incorporating **weather data** also **significantly improved** the model as the improved GLM alone was **4.01% better than the baseline model**. The variables used showed a mix of the **current climate** of the month and **recent history** in the location were both important for accurate predictions. Having an AUC of almost 86% is really strong for a model based on rare events. If I was to continue this data analysis, I would **add** some other variables like vegetation, land cover, and/or biomass, which likely would further improve wildfire prediction. 
+
+## Sources Sited
+
+**Climate Data Store**. cds.climate.copernicus.eu.
+
+**Kavlakoglu, Eda**, and Erika Russi. “XGBoost.” What is XGBoost?, 17 Nov. 2025, www.ibm.com/think/topics/xgboost.
+
+**United States Joint Economic Committee.** “Climate-exacerbated wildfires cost the U.S. between $394 to $893 billion each year in economic costs and damages.” Climate-exacerbated Wildfires Cost the U.S. Between $394 to $893 Billion Each Year in Economic Costs and Damages - United States Joint Economic Committee, 16 Oct. 2023, www.jec.senate.gov/public/index.cfm/democrats/2023/10/climate-exacerbated-wildfires-cost-the-u-s-between-394-to-893-billion-each-year-in-economic-costs-and-damages.
+
+## Refrences
+
+---. 6.2 Figures | R Markdown: The Definitive Guide. 3 Feb. 2026, yihui.org/rmarkdown/tufte-figures.
+
+Grolemund, Yihui Xie J. J. Allaire, Garrett. 3.1 HTML Document | R Markdown: The Definitive Guide. 3 Feb. 2026, yihui.org/rmarkdown/html-document#figure-options.
+
+Output Formats. rmarkdown.rstudio.com/lesson-9.html.
+
+“Region Map and Listing.” California Association of Local Behavioral Health Boards & Commissions, www.calbhbc.org/region-map-and-listing.html.
